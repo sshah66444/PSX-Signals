@@ -280,40 +280,8 @@ def run_daily_market_cycle(
     target_symbols = symbols if symbols else list(watchlist.keys())
     messages = []
 
-    # 1. Fetch KSE-100 Index and Macro Market Regime
-    print("1. Fetching KSE-100 index and macro market regime...")
-    df_kse, regime_info = fetch_kse100_index()
-    regime_name = regime_info.get("regime", "UNKNOWN")
-    is_bullish = regime_info.get("is_bullish", True)
-    kse_close = regime_info.get("close", 0.0)
-    kse_ema50 = regime_info.get("ema50", 0.0)
-    is_kse_settled = regime_info.get("is_settled", True)
-    expected_sess_date = regime_info.get("expected_date", "")
-    kse_last_date = regime_info.get("last_date", "")
-    print(f"   KSE-100 Regime: {regime_name} (Close: {kse_close:,.0f} vs 50 EMA: {kse_ema50:,.0f}) | Settled: {is_kse_settled} (Expected: {expected_sess_date})")
-
-    # Strict Session Freshness Guard:
-    # If today's market session has concluded, but upstream data feeds (Yahoo Finance) have not yet published
-    # today's closing settlement candle, pause to prevent emitting buy signals on stale prior-session data.
-    if strict_freshness and not is_kse_settled:
-        today_str = datetime.date.today().strftime("%d-%b-%Y")
-        pending_msg = (
-            f"⏳ <b>PSX AlphaSignals — EOD Settlement Pending</b>\n"
-            f"📅 Date: <b>{today_str}</b>\n"
-            f"────────────────────────\n"
-            f"The PSX market session for today (<b>{expected_sess_date}</b>) has concluded, "
-            f"but upstream data feeds (Yahoo Finance) have not yet finalized today's closing settlement.\n\n"
-            f"• Latest available session: <b>{kse_last_date}</b>\n"
-            f"• Daily scan paused to protect execution integrity (no trades on stale data).\n"
-            f"• Scans will evaluate once today's closing candles are ingested (typically by 7:30 PM PKT).\n\n"
-            f"<i>Execution integrity guard active: no stale trades emitted.</i>"
-        )
-        print(f"   [FRESHNESS GUARD] Session {expected_sess_date} pending EOD settlement (latest bar: {kse_last_date}). Halting daily scan.")
-        if not dry_run and token and chat_id:
-            desk.post("desk", pending_msg, _desk_send, chat_id=chat_id, token=token)
-        return [pending_msg]
-
-    print(f"2. Fetching real market data for {len(target_symbols)} symbols...")
+    # 1. Fetch real market data for all target symbols first
+    print(f"1. Fetching real market data for {len(target_symbols)} symbols...")
     market_data = {}
     skipped_symbols = []
 
@@ -324,24 +292,51 @@ def run_daily_market_cycle(
         else:
             skipped_symbols.append((sym, res.get("error", "Data unavailable")))
 
-    # 1b. Benchmark fallback. PSX retired the public KSE-100 history endpoint, so a
-    # stale/missing official index would gate every breakout on month-old data.
-    # Build an equal-weight proxy from the constituent data we just fetched.
+    # 2. Resolve market regime and benchmark (official KSE-100 or constituent proxy)
+    print("2. Resolving market regime and benchmark...")
+    df_kse, regime_info = fetch_kse100_index()
     if df_kse is None or regime_info.get("benchmark_stale"):
+        # PSX retired the public KSE-100 history endpoint, so a stale/missing official index
+        # would gate every breakout on month-old data. Build an equal-weight proxy from the
+        # constituent data we just fetched.
         df_synth, regime_synth = build_synthetic_benchmark(market_data)
         if df_synth is not None and len(df_synth) >= 50:
             df_kse, regime_info = df_synth, regime_synth
-            regime_name = regime_info.get("regime", "UNKNOWN")
-            is_bullish = regime_info.get("is_bullish", True)
-            kse_close = regime_info.get("close", 0.0)
-            kse_ema50 = regime_info.get("ema50", 0.0)
-            is_kse_settled = regime_info.get("is_settled", True)
-            expected_sess_date = regime_info.get("expected_date", "")
-            kse_last_date = regime_info.get("last_date", "")
             print(
                 f"   Benchmark: PSX index feed unavailable -> equal-weight proxy "
-                f"({regime_info.get('constituents')} names, {regime_name}, last {kse_last_date})"
+                f"({regime_info.get('constituents')} names, {regime_info.get('regime')}, last {regime_info.get('last_date')})"
             )
+
+    regime_name = regime_info.get("regime", "UNKNOWN")
+    is_bullish = regime_info.get("is_bullish", True)
+    kse_close = regime_info.get("close", 0.0)
+    kse_ema50 = regime_info.get("ema50", 0.0)
+    is_kse_settled = regime_info.get("is_settled", True)
+    expected_sess_date = regime_info.get("expected_date", "")
+    kse_last_date = regime_info.get("last_date", "")
+    print(f"   Benchmark Regime: {regime_name} (Close: {kse_close:,.0f} vs 50 EMA: {kse_ema50:,.0f}) | Settled: {is_kse_settled} (Expected: {expected_sess_date})")
+
+    # Strict Session Freshness Guard:
+    # If today's market session has concluded, but upstream data feeds have not yet published
+    # today's closing settlement candle (neither official index nor constituent proxy is settled),
+    # pause to prevent emitting buy signals on stale prior-session data.
+    if strict_freshness and not is_kse_settled:
+        today_str = datetime.date.today().strftime("%d-%b-%Y")
+        pending_msg = (
+            f"⏳ <b>PSX AlphaSignals — EOD Settlement Pending</b>\n"
+            f"📅 Date: <b>{today_str}</b>\n"
+            f"────────────────────────\n"
+            f"The PSX market session for today (<b>{expected_sess_date}</b>) has concluded, "
+            f"but upstream data feeds have not yet finalized today's closing settlement.\n\n"
+            f"• Latest available session: <b>{kse_last_date}</b>\n"
+            f"• Daily scan paused to protect execution integrity (no trades on stale data).\n"
+            f"• Scans will evaluate once today's closing candles are ingested (typically by 7:30 PM PKT).\n\n"
+            f"<i>Execution integrity guard active: no stale trades emitted.</i>"
+        )
+        print(f"   [FRESHNESS GUARD] Session {expected_sess_date} pending EOD settlement (latest bar: {kse_last_date}). Halting daily scan.")
+        if not dry_run and token and chat_id:
+            desk.post("desk", pending_msg, _desk_send, chat_id=chat_id, token=token)
+        return [pending_msg]
 
     # 3. Audit existing open setups. Collected only -- broadcasting happens
     # after the header is built (see step 6), so subscribers always see the
