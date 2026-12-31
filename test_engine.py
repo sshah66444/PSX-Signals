@@ -1385,6 +1385,73 @@ def test_psx_snapshot():
             assert res["status"] == "OK"
             assert res["source"].startswith("PSX official EOD"), res["source"]
             assert res["last_date"] == str(session)
+
+            # 5. Cold-cache GitHub Actions scenario: cache has only 1 PSX row,
+            #    Yahoo Finance lags by 1 session -> must merge today's bar onto Yahoo history
+            original_yf = data_engine._fetch_from_yahoo
+            try:
+                data_engine._fetch_from_yahoo = lambda sym, period="6mo": history.copy()
+                with tempfile.TemporaryDirectory() as cold_tmp:
+                    data_engine.CACHE_DIR = cold_tmp
+                    snap.CACHE_DIR = cold_tmp
+                    cold_first = snap.update_cache(frame, session_date=session)
+                    assert cold_first["updated"] == 2, cold_first
+                    cold_marker = json.load(open(os.path.join(cold_tmp, "OGDC_psx.json")))
+                    assert "bar" in cold_marker and "ldcp" in cold_marker, cold_marker
+
+                    cold_res = data_engine.fetch_psx_stock(
+                        "OGDC", max_age_days=60, require_settled_session=False
+                    )
+                    assert cold_res["status"] == "OK", cold_res
+                    assert len(cold_res["df"]) == 41, f"expected 41 rows, got {len(cold_res['df'])}"
+                    assert cold_res["last_date"] == str(session), cold_res["last_date"]
+                    assert float(cold_res["df"]["Close"].iloc[-1]) == 301.25
+                    assert cold_res["has_true_ohlc"] is True
+                    assert cold_res["source"].startswith("PSX official EOD"), cold_res["source"]
+                    saved_cold = pd.read_csv(
+                        os.path.join(cold_tmp, "OGDC_real.csv"), index_col=0, parse_dates=True
+                    )
+                    assert len(saved_cold) == 41, f"expected 41 persisted rows, got {len(saved_cold)}"
+
+                # 6. Legacy marker fallback (no "bar" key in _psx.json)
+                with tempfile.TemporaryDirectory() as legacy_tmp:
+                    data_engine.CACHE_DIR = legacy_tmp
+                    snap.CACHE_DIR = legacy_tmp
+                    snap.update_cache(frame, session_date=session)
+                    legacy_marker_path = os.path.join(legacy_tmp, "OGDC_psx.json")
+                    legacy_marker = json.load(open(legacy_marker_path))
+                    legacy_marker.pop("bar", None)
+                    legacy_marker.pop("ldcp", None)
+                    with open(legacy_marker_path, "w") as fh:
+                        json.dump(legacy_marker, fh)
+
+                    leg_res = data_engine.fetch_psx_stock(
+                        "OGDC", max_age_days=60, require_settled_session=False
+                    )
+                    assert leg_res["status"] == "OK", leg_res
+                    assert len(leg_res["df"]) == 41, f"expected 41 rows, got {len(leg_res['df'])}"
+                    assert leg_res["last_date"] == str(session), leg_res["last_date"]
+                    assert float(leg_res["df"]["Close"].iloc[-1]) == 301.25
+
+                # 7. Holiday-duplicate guard: identical OHLCV + LDCP != prev Close
+                last_row = history.iloc[-1]
+                dup_bar = pd.DataFrame(
+                    {
+                        "Open": [float(last_row["Open"])],
+                        "High": [float(last_row["High"])],
+                        "Low": [float(last_row["Low"])],
+                        "Close": [float(last_row["Close"])],
+                        "Volume": [int(last_row["Volume"])],
+                    },
+                    index=pd.DatetimeIndex([pd.Timestamp(session)], name="Date"),
+                )
+                merged_dup, was_merged = data_engine._merge_psx_snapshot_bar(
+                    history, dup_bar, ldcp=float(last_row["Close"]) * 0.95
+                )
+                assert was_merged is False, "duplicate holiday bar must be rejected"
+                assert len(merged_dup) == 40, len(merged_dup)
+            finally:
+                data_engine._fetch_from_yahoo = original_yf
         finally:
             data_engine.CACHE_DIR = original_cache
             snap.CACHE_DIR = original_cache

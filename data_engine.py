@@ -7,6 +7,7 @@ Zero synthetic fabrication in production.
 from __future__ import annotations
 import os
 import json
+import math
 import datetime
 import requests
 import pandas as pd
@@ -481,6 +482,127 @@ def _load_preferred_cache(clean_symbol: str, cache_file: str, max_age_days: int)
     return None, None
 
 
+def _load_pending_psx_snapshot_bar(
+    clean_symbol: str, cache_file: str, max_age_days: int
+) -> tuple[pd.DataFrame | None, str | None, float | None]:
+    """
+    Loads a fresh single-session official PSX bar from `<SYM>_psx.json` (or legacy
+    fallback from `cache_file`) so cold-cache runs can merge today's exchange close
+    onto lagging vendor history instead of discarding it.
+    """
+    marker_path = os.path.join(CACHE_DIR, f"{clean_symbol}_psx.json")
+    if not os.path.exists(marker_path):
+        return None, None, None
+    try:
+        with open(marker_path) as fh:
+            meta = json.load(fh)
+        session_str = str(meta.get("session") or "")[:10]
+        session_date = datetime.date.fromisoformat(session_str)
+        age_days = max(0, (datetime.date.today() - session_date).days)
+        if age_days > max_age_days:
+            return None, None, None
+
+        bar = None
+        raw_bar = meta.get("bar")
+        if isinstance(raw_bar, dict):
+            req = ("Open", "High", "Low", "Close", "Volume")
+            if all(k in raw_bar for k in req):
+                bar = {k: float(raw_bar[k]) for k in req}
+        elif os.path.exists(cache_file):
+            cdf = pd.read_csv(cache_file, index_col=0, parse_dates=True)
+            cdf.index = pd.to_datetime(cdf.index).tz_localize(None)
+            matches = cdf[cdf.index.date == session_date]
+            if not matches.empty:
+                r = matches.iloc[-1]
+                bar = {
+                    "Open": float(r["Open"]),
+                    "High": float(r["High"]),
+                    "Low": float(r["Low"]),
+                    "Close": float(r["Close"]),
+                    "Volume": float(r["Volume"]),
+                }
+
+        if not bar:
+            return None, None, None
+        o, h, l, c, v = bar["Open"], bar["High"], bar["Low"], bar["Close"], bar["Volume"]
+        if not all(math.isfinite(x) for x in (o, h, l, c, v)):
+            return None, None, None
+        if o <= 0 or c <= 0 or l <= 0 or v < 0:
+            return None, None, None
+        if h < max(o, c) or l > min(o, c):
+            return None, None, None
+
+        bar_df = pd.DataFrame(
+            {
+                "Open": [o],
+                "High": [h],
+                "Low": [l],
+                "Close": [c],
+                "Volume": [int(v)],
+            },
+            index=pd.DatetimeIndex([pd.Timestamp(session_date)], name="Date"),
+        )
+        raw_ldcp = meta.get("ldcp")
+        ldcp = None
+        if raw_ldcp is not None:
+            ldcp_val = float(raw_ldcp)
+            if math.isfinite(ldcp_val) and ldcp_val > 0:
+                ldcp = ldcp_val
+        return bar_df, session_str, ldcp
+    except Exception:
+        return None, None, None
+
+
+def _merge_psx_snapshot_bar(
+    history_df: pd.DataFrame,
+    psx_bar_df: pd.DataFrame | None,
+    ldcp: float | None = None,
+) -> tuple[pd.DataFrame, bool]:
+    """
+    Merges an official PSX single-session bar onto historical OHLCV data.
+    Skips stale snapshots older than history and guards against holiday repeats
+    where the market-summary page echoes the prior session verbatim.
+    """
+    if (
+        history_df is None
+        or history_df.empty
+        or psx_bar_df is None
+        or psx_bar_df.empty
+    ):
+        return history_df, False
+
+    hist = history_df[["Open", "High", "Low", "Close", "Volume"]].copy()
+    psx = psx_bar_df[["Open", "High", "Low", "Close", "Volume"]].copy()
+    hist.index = pd.to_datetime(hist.index).tz_localize(None)
+    psx.index = pd.to_datetime(psx.index).tz_localize(None)
+
+    psx_date = psx.index[-1].date()
+    last_hist_date = hist.index[-1].date()
+    if psx_date < last_hist_date:
+        return history_df, False
+
+    if psx_date > last_hist_date:
+        prev = hist.iloc[-1]
+        curr = psx.iloc[-1]
+        prev_vol = float(prev["Volume"])
+        prev_close = float(prev["Close"])
+        ohlcv_same = all(
+            abs(float(curr[col]) - float(prev[col])) <= 1e-4
+            for col in ("Open", "High", "Low", "Close", "Volume")
+        )
+        ldcp_mismatch = (
+            ldcp is None
+            or (prev_close > 0 and abs(ldcp - prev_close) / prev_close > 0.002)
+        )
+        if prev_vol > 0 and ohlcv_same and ldcp_mismatch:
+            return history_df, False
+
+    merged = pd.concat([hist, psx])
+    merged = merged[~merged.index.duplicated(keep="last")].sort_index()
+    merged.index.name = "Date"
+    return merged, True
+
+
 MAX_SERIES_GAP_DAYS = 15  # PSX holidays rarely exceed a week; bigger means missing data
 
 
@@ -553,20 +675,37 @@ def fetch_psx_stock(
         has_true_ohlc = check_has_true_ohlc(df)
         source = broker_source + (" — Verified True OHLC" if has_true_ohlc else " — OHLC approximated")
 
+    # On a cold cache (e.g. fresh CI runner), psx_snapshot.py may have saved only
+    # today's single official bar. Capture it BEFORE Yahoo overwrites cache_file.
+    pending_psx_bar, pending_psx_date, pending_psx_ldcp = (None, None, None)
+    if df is None:
+        pending_psx_bar, pending_psx_date, pending_psx_ldcp = _load_pending_psx_snapshot_bar(
+            clean_symbol, cache_file, max_age_days
+        )
+
     # 1. Try Yahoo Finance (.KA) - Primary Source for verified true OHLCV
     if df is None:
         try:
             df_yf = _fetch_from_yahoo(clean_symbol, period=period)
             if df_yf is not None:
+                df_candidate, merged_psx = _merge_psx_snapshot_bar(
+                    df_yf, pending_psx_bar, ldcp=pending_psx_ldcp
+                )
                 is_valid, reason, age = validate_market_data(
-                    df_yf,
+                    df_candidate,
                     max_age_days=max_age_days,
                     require_settled_session=require_settled_session,
                 )
                 if is_valid:
-                    df = df_yf
-                    has_true_ohlc = check_has_true_ohlc(df_yf)
-                    source = f"Yahoo Finance ({clean_symbol}.KA) — Verified True OHLC" if has_true_ohlc else f"Yahoo Finance ({clean_symbol}.KA) — Flat Wicks"
+                    df = df_candidate
+                    has_true_ohlc = check_has_true_ohlc(df_candidate)
+                    if merged_psx:
+                        source = (
+                            f"PSX official EOD ({pending_psx_date}) + Yahoo Finance ({clean_symbol}.KA)"
+                            + (" — Verified True OHLC" if has_true_ohlc else " — Flat Wicks")
+                        )
+                    else:
+                        source = f"Yahoo Finance ({clean_symbol}.KA) — Verified True OHLC" if has_true_ohlc else f"Yahoo Finance ({clean_symbol}.KA) — Flat Wicks"
                     df.to_csv(cache_file)
         except Exception:
             df = None
@@ -575,6 +714,9 @@ def fetch_psx_stock(
     if df is None and not force_refresh and os.path.exists(cache_file):
         try:
             df_cache = pd.read_csv(cache_file, index_col=0, parse_dates=True)
+            df_cache, merged_psx = _merge_psx_snapshot_bar(
+                df_cache, pending_psx_bar, ldcp=pending_psx_ldcp
+            )
             cached_dt = df_cache.index[-1].date() if hasattr(df_cache.index[-1], "date") else df_cache.index[-1]
             # If cache is from a previous session and we require settled session or expect a newer session,
             # do not accept prematurely unless network sources have failed
@@ -587,7 +729,10 @@ def fetch_psx_stock(
                 if is_valid:
                     df = df_cache
                     has_true_ohlc = check_has_true_ohlc(df_cache)
-                    source = f"Verified Local Cache ({clean_symbol}) — {'True OHLC' if has_true_ohlc else 'OHLC approximated'}"
+                    prefix = f"PSX official EOD ({pending_psx_date}) + " if merged_psx else ""
+                    source = f"{prefix}Verified Local Cache ({clean_symbol}) — {'True OHLC' if has_true_ohlc else 'OHLC approximated'}"
+                    if merged_psx:
+                        df.to_csv(cache_file)
         except Exception:
             df = None
 
@@ -598,6 +743,9 @@ def fetch_psx_stock(
         try:
             df_dps = _fetch_from_psx_dps(clean_symbol)
             if df_dps is not None:
+                df_dps, merged_psx = _merge_psx_snapshot_bar(
+                    df_dps, pending_psx_bar, ldcp=pending_psx_ldcp
+                )
                 is_valid, reason, age = validate_market_data(
                     df_dps,
                     max_age_days=max_age_days,
@@ -606,7 +754,8 @@ def fetch_psx_stock(
                 if is_valid:
                     df = df_dps
                     has_true_ohlc = False  # DPS schema lacks true intraday High/Low wicks
-                    source = "PSX Official Portal (DPS) — OHLC approximated (Close/Open only)"
+                    prefix = f"PSX official EOD ({pending_psx_date}) + " if merged_psx else ""
+                    source = f"{prefix}PSX Official Portal (DPS) — OHLC approximated (Close/Open only)"
                     df.to_csv(cache_file)
         except Exception:
             df = None
@@ -615,6 +764,9 @@ def fetch_psx_stock(
     if df is None and os.path.exists(cache_file):
         try:
             df_cache = pd.read_csv(cache_file, index_col=0, parse_dates=True)
+            df_cache, merged_psx = _merge_psx_snapshot_bar(
+                df_cache, pending_psx_bar, ldcp=pending_psx_ldcp
+            )
             is_valid, reason, age = validate_market_data(
                 df_cache,
                 max_age_days=max_age_days,
@@ -623,7 +775,10 @@ def fetch_psx_stock(
             if is_valid:
                 df = df_cache
                 has_true_ohlc = check_has_true_ohlc(df_cache)
-                source = f"Verified Local Cache ({clean_symbol}) — {'True OHLC' if has_true_ohlc else 'OHLC approximated'}"
+                prefix = f"PSX official EOD ({pending_psx_date}) + " if merged_psx else ""
+                source = f"{prefix}Verified Local Cache ({clean_symbol}) — {'True OHLC' if has_true_ohlc else 'OHLC approximated'}"
+                if merged_psx:
+                    df.to_csv(cache_file)
         except Exception:
             df = None
 

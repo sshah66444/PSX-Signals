@@ -216,6 +216,14 @@ def update_cache(frame: pd.DataFrame, session_date: datetime.date = None,
                     "rows": int(len(merged)),
                     "last_date": merged.index[-1].strftime("%Y-%m-%d"),
                     "sector": getattr(row, "sector", "") or "",
+                    "ldcp": float(row.ldcp) if pd.notna(row.ldcp) and float(row.ldcp) > 0 else None,
+                    "bar": {
+                        "Open": float(row.open),
+                        "High": float(row.high),
+                        "Low": float(row.low),
+                        "Close": float(row.close),
+                        "Volume": int(row.volume),
+                    },
                 }
                 with open(os.path.join(CACHE_DIR, f"{row.symbol}_psx.json"), "w") as fh:
                     json.dump(marker, fh, indent=2)

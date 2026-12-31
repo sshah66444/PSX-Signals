@@ -10,7 +10,7 @@ import daily_briefing as b
 
 class BriefingTests(unittest.TestCase):
     def setUp(self):
-        self.c=b.load_config();self.tmp=tempfile.TemporaryDirectory()
+        self.c=dict(b.load_config(),calendar_year=2026,holidays=['2026-11-09','2026-12-25']);self.tmp=tempfile.TemporaryDirectory()
         self.j=b.Journal(Path(self.tmp.name)/'journal.db')
         self.messages=[]
         self.sender=lambda text:self.messages.append(text) or 99
@@ -60,6 +60,12 @@ class BriefingTests(unittest.TestCase):
         self.assertFalse(b.session_day(date(2026,12,25),self.c))
     def test_calendar_expiry_fails_closed(self):
         with self.assertRaises(ValueError):b.next_session(date(2026,12,31),self.c)
+    def test_live_2027_calendar_config(self):
+        live_c=b.load_config()
+        self.assertEqual(live_c['calendar_year'],2027)
+        self.assertFalse(b.session_day(date(2027,2,5),live_c))
+        self.assertEqual(b.next_session(date(2027,11,8),live_c),date(2027,11,10))
+        with self.assertRaises(ValueError):b.next_session(date(2027,12,31),live_c)
     def test_preparation_does_not_deliver(self):
         self.assertTrue(b.tick(self.c,self.j,self.sender,self.now('19:00')))
         self.assertFalse(self.messages)
